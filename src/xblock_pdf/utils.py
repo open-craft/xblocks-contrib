@@ -8,11 +8,11 @@ from urllib.parse import urlparse
 
 import requests
 from django.conf import settings
-from django.contrib.auth.models import AbstractBaseUser
 from django.core.files.uploadedfile import InMemoryUploadedFile
 from opaque_keys.edx.locator import BlockUsageLocator, LibraryUsageLocatorV2
 from requests import HTTPError
 from webob import Response
+from xblock.core import XBlock
 
 logger = getLogger(__name__)
 
@@ -40,32 +40,30 @@ def get_conversion_url() -> str | None:
 
 
 def add_asset(
-    location: BlockUsageLocator | LibraryUsageLocatorV2,
+    block: XBlock,
     # Must have the 'name' attribute set.
     asset: InMemoryUploadedFile,
-    user: AbstractBaseUser,
 ) -> str:  # pragma: no cover
     """
     Adds an asset for this block. If we aren't in the studio environment, will create ImportErrors.
     Easily mocked for tests.
     """
-    # pylint: disable=import-error,import-outside-toplevel
-    from cms.djangoapps.contentstore.asset_storage_handlers import update_course_run_asset
+    file_service = block.runtime.service(block, "files")
 
-    # pylint: disable=import-error,import-outside-toplevel
-    from openedx.core.djangoapps.content_libraries.api import add_library_block_static_asset_file
+    location = block.scope_ids.usage_id
 
     match location:
         case BlockUsageLocator():
-            asset = update_course_run_asset(location.course_key, asset)
-            return asset.get_static_path_from_location(asset.location)
+            return file_service.add_asset_to_context(location, asset)
         case LibraryUsageLocatorV2():
             # Static assets with a /static/ prefix rendered by the backend have their paths
             # translated to the paths for loading library assets.
             path = f"static/{asset.name}"
             # The path must be stored without the leading slash.
-            add_library_block_static_asset_file(location, path, asset.read(), user)
+            file_service.add_asset_to_block(location, asset)
             return "/" + path
+        case _:
+            raise NotImplementedError("Unsupported block location.")
 
 
 def fetch_external_url(
@@ -84,30 +82,25 @@ def fetch_external_url(
     return response.content
 
 
-def fetch_source_asset(
-    location: BlockUsageLocator | LibraryUsageLocatorV2, source_url: str
-) -> bytes:  # pragma: no cover
+def fetch_source_asset(block: XBlock, source_url: str) -> bytes:
     """
     Fetch a source asset and return its bytes. When using a full URL, pull it via requests. When using
     an absolute URL in a library, find the relevant asset and return its bytes.
     """
-    # pylint: disable=import-error,import-outside-toplevel
-    from openedx.core.djangoapps.content_libraries import api as libraries_api
-
-    # pylint: disable=import-error,import-outside-toplevel
-    from openedx_content import api as content_api
-
     if not source_url.startswith("/"):
         return fetch_external_url(source_url)
+
+    file_service = block.runtime.service(block, "files")
+
+    location = block.scope_ids.usage_id
+
     match location:
         case BlockUsageLocator():
-            return fetch_external_url(source_url)
+            return file_service.get_context_asset_content(location, source_url)
         case LibraryUsageLocatorV2():
-            version_uuid = libraries_api.get_component_from_usage_key(location).versioning.draft.uuid
-            component_version = content_api.get_component_version_by_uuid(version_uuid)
-            media = component_version.componentversionmedia_set.get(path=source_url[1:]).media
-            with media.read_file() as f:
-                return f.read()
+            return file_service.get_block_asset_content(location, source_url)
+        case _:
+            raise NotImplementedError("Unsupported block location.")
 
 
 def convert_to_pdf(source_filename: str, data: bytes, filename: str) -> InMemoryUploadedFile | None:

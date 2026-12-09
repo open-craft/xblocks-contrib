@@ -4,7 +4,6 @@ import json
 from logging import getLogger
 from urllib.parse import urlparse
 
-from django.contrib.auth import get_user_model
 from django.utils.translation import gettext_noop as _
 from requests import HTTPError, Timeout
 from web_fragments.fragment import Fragment
@@ -28,7 +27,7 @@ logger = getLogger(__name__)
 
 
 @XBlock.needs("i18n", "user")
-@XBlock.wants("studio_user_permissions")
+@XBlock.wants("studio_user_permissions", "files")
 class PDFBlock(XBlock):
     """PDF XBlock. Allows authors to embed PDFs in their courses."""
 
@@ -139,6 +138,16 @@ class PDFBlock(XBlock):
             return error_response(
                 {"error": _("Conversion endpoint may only be called in a studio permissions-aware environment.")}
             )
+        files_service = self.runtime.service(self, "files")
+        if not files_service:
+            return error_response(
+                {
+                    "error": _(
+                        "Platform does not provide the files XBlock service. You may need to upgrade your copy of "
+                        "the Open edX Platform."
+                    )
+                }
+            )
         can_upload = (
             # Need both, since we implicitly overwrite previously generated PDFs as-needed.
             permissions_service.can_edit_files(self.context_key)
@@ -151,12 +160,9 @@ class PDFBlock(XBlock):
             )
         if not is_gotenberg_enabled():
             return error_response({"error": _("Gotenberg not enabled. PDF Conversion unavailable.")})
-        user_service = self.runtime.service(self, "user")
-        user_attrs = user_service.get_current_user().opt_attrs
-        user = get_user_model().objects.get(id=user_attrs.get("edx-platform.user_id"))
         output_name = f"{self.scope_ids.usage_id}.pdf"
         try:
-            file_bytes = fetch_source_asset(self.scope_ids.usage_id, data["url"])
+            file_bytes = fetch_source_asset(self, data["url"])
         except (HTTPError, Timeout):
             logger.exception(_("Failed to fetch document at %s."), data["url"])
             return error_response({"error": _("Could not fetch source document.")}, status=502)
@@ -165,4 +171,4 @@ class PDFBlock(XBlock):
         result = convert_to_pdf(source_filename, file_bytes, output_name)
         if result is None:
             return error_response({"error": _("PDF Conversion failed.")}, status=500)
-        return {"url": add_asset(self.scope_ids.usage_id, result, user)}
+        return {"url": add_asset(self, result)}

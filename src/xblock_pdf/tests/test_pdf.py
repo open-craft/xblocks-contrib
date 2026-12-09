@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from django.contrib.auth.models import User
 from django.test import override_settings
+from opaque_keys.edx.locator import BlockUsageLocator, LibraryUsageLocatorV2
 from requests import Response
 from requests.exceptions import HTTPError
 from xblock.field_data import DictFieldData
@@ -15,7 +16,7 @@ from xblock.fields import ScopeIds
 from xblock.test.toy_runtime import ToyRuntime
 
 from xblock_pdf import PDFBlock
-from xblock_pdf.utils import error_response, fetch_external_url
+from xblock_pdf.utils import fetch_external_url
 
 MockOptValues = TypedDict("MockOptValues", {"edx-platform.user_is_staff": bool, "edx-platform.user_id": int})
 
@@ -35,6 +36,24 @@ class ToyUserService:
 
     def get_current_user(self):
         return self._user
+
+
+class ToyFileService:
+    """
+    Toy version of the file service that implements just enough for us to test with.
+    """
+
+    def __init__(self, *, add_return_value: str = "", get_return_value: bytes = b""):
+        self._add_return_value = add_return_value
+        self._get_return_value = get_return_value
+        self.add_asset_to_block = MagicMock()
+        self.add_asset_to_block.return_value = add_return_value
+        self.add_asset_to_context = MagicMock()
+        self.add_asset_to_context.return_value = add_return_value
+        self.get_block_asset_content = MagicMock()
+        self.get_block_asset_content.return_value = get_return_value
+        self.get_context_asset_content = MagicMock()
+        self.get_context_asset_content.return_value = get_return_value
 
 
 class ToyPermissionsService:
@@ -68,9 +87,13 @@ class ToyServiceRuntime(ToyRuntime):
         raise NotImplementedError("Not used, but required for override of the abstract class.")
 
 
-def make_block(*, services: dict[str, Any] | None = None, **fields: str) -> PDFBlock:
+def make_block(*, services: dict[str, Any] | None = None, library: bool = False, **fields: str) -> PDFBlock:
     """Build a block with specific fields set."""
-    scope_ids = ScopeIds("1", "2", "3", "4")
+    if library:
+        usage_id = LibraryUsageLocatorV2.from_string("lb:TestOrg:TS102:pdf:my_pdf")
+    else:
+        usage_id = BlockUsageLocator.from_string("block-v1:Test+TS202+2026+type@pdf+block@my_pdf")
+    scope_ids = ScopeIds("1", "2", "3", fields.get("usage_id", usage_id))
     return PDFBlock(ToyServiceRuntime(services=services), scope_ids=scope_ids, field_data=DictFieldData(data=fields))
 
 
@@ -150,6 +173,7 @@ def test_convert_pdf_fails_no_gotenberg():
     block = make_block(
         services={
             "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
+            "files": ToyFileService(),
         }
     )
     request = mock_handle_request({"url": "https://example.com/thing.doc"})
@@ -171,7 +195,7 @@ def test_convert_pdf_fails_no_permissions_service():
 
 
 @override_settings(GOTENBERG_HOST=None)
-def test_convert_pdf_fails_not_authorized():
+def test_convert_pdf_fails_no_files_service():
     """
     Test that PDF conversion fails if Gotenberg is not available.
     """
@@ -182,24 +206,40 @@ def test_convert_pdf_fails_not_authorized():
     )
     request = mock_handle_request({"url": "https://example.com/thing.doc"})
     result = block.convert_pdf(request)
+    assert result.status_code == 400
+    assert b"Platform does not provide the files XBlock service." in result.body
+
+
+@override_settings(GOTENBERG_HOST=None)
+def test_convert_pdf_fails_not_authorized():
+    """
+    Test that PDF conversion fails if Gotenberg is not available.
+    """
+    block = make_block(
+        services={
+            "studio_user_permissions": ToyPermissionsService(can_edit_files=False, can_create_files=True),
+            "files": ToyFileService(),
+        }
+    )
+    request = mock_handle_request({"url": "https://example.com/thing.doc"})
+    result = block.convert_pdf(request)
     assert result.status_code == 403
     assert b"You do not have permission to manage files for this block." in result.body
 
 
 @override_settings(GOTENBERG_HOST="https://gotenberg/")
 @patch("xblock_pdf.block.logger")
-@patch("xblock_pdf.block.fetch_source_asset")
 @pytest.mark.django_db
-def test_failed_fetch_logs(mock_fetch, mock_log):
+def test_failed_fetch_logs(mock_log):
     block = make_block(
         services={
             "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
             "user": ToyUserService(
                 is_staff=True, user_id=User.objects.create(username="beep", email="beep@example.com").id
             ),
+            "files": ToyFileService(),
         }
     )
-    mock_fetch.side_effect = HTTPError(response=error_response({"error": "Failed."}, status=400))
     request = mock_handle_request({"url": "https://example.com/thing.doc"})
     result = block.convert_pdf(request)
     assert mock_log.exception.has_been_called()
@@ -207,21 +247,25 @@ def test_failed_fetch_logs(mock_fetch, mock_log):
     assert b"Could not fetch source document." in result.body
 
 
-@override_settings(GOTENBERG_HOST="https://gotenberg/")
+@override_settings(GOTENBERG_HOST="https://gotenberg/", LMS_ROOT_URL="https://example.com/")
 @patch("xblock_pdf.utils.requests")
-@patch("xblock_pdf.block.fetch_source_asset")
 @pytest.mark.django_db
-def test_failed_conversion(mock_fetch, mock_requests):
+def test_failed_conversion(mock_requests):
     block = make_block(
         services={
             "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
             "user": ToyUserService(
                 is_staff=True, user_id=User.objects.create(username="beep", email="beep@example.com").id
             ),
+            "files": ToyFileService(),
         }
     )
-    mock_fetch.return_value = b"beep"
-    mock_requests.return_value = error_response({"error": "Nope."})
+    mock_response = Response()
+    mock_response.__setstate__({"status_code": 200, "_content": b"boop"})
+    mock_requests.get.return_value = mock_response
+    mock_response = Response()
+    mock_response.__setstate__({"status_code": 400, "_content": b"beep"})
+    mock_requests.post.return_value = mock_response
     request = mock_handle_request({"url": "https://example.com/thing.doc"})
     result = block.convert_pdf(request)
     assert result.status_code == 500
@@ -229,28 +273,71 @@ def test_failed_conversion(mock_fetch, mock_requests):
 
 
 @override_settings(GOTENBERG_HOST="https://gotenberg/")
-@patch("xblock_pdf.block.add_asset")
 @patch("xblock_pdf.utils.requests")
-@patch("xblock_pdf.block.fetch_source_asset")
 @pytest.mark.django_db
-def test_successful_conversion_with_perms_service(mock_fetch, mock_requests, mock_add_asset):
+def test_successful_conversion_course(mock_requests):
     block = make_block(
         services={
             "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
             "user": ToyUserService(
                 is_staff=True, user_id=User.objects.create(username="beep", email="beep@example.com").id
             ),
+            "files": ToyFileService(add_return_value="/static/thing.pdf"),
         }
     )
-    mock_fetch.return_value = b"beep"
     mock_response = Response()
     mock_response.__setstate__({"status_code": 200, "_content": b"boop"})
     mock_requests.post.return_value = mock_response
-    mock_add_asset.return_value = "https://example.com/exported.pdf"
-    request = mock_handle_request({"url": "https://example.com/thing.doc"})
+    request = mock_handle_request({"url": "/static/thing.doc"})
     result = block.convert_pdf(request)
     assert result.status_code == 200
-    assert b"https://example.com/exported.pdf" in result.body
+    assert b"/static/thing.pdf" in result.body
+
+
+@override_settings(GOTENBERG_HOST="https://gotenberg/")
+@patch("xblock_pdf.utils.requests")
+@pytest.mark.django_db
+def test_successful_conversion_library(mock_requests):
+    block = make_block(
+        services={
+            "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
+            "user": ToyUserService(
+                is_staff=True, user_id=User.objects.create(username="beep", email="beep@example.com").id
+            ),
+            "files": ToyFileService(add_return_value="/static/thing.pdf"),
+        },
+        library=True,
+    )
+    mock_response = Response()
+    mock_response.__setstate__({"status_code": 200, "_content": b"boop"})
+    mock_requests.post.return_value = mock_response
+    request = mock_handle_request({"url": "/static/thing.doc"})
+    result = block.convert_pdf(request)
+    assert result.status_code == 200
+    assert b"/static/lb:TestOrg:TS102:pdf:my_pdf.pdf" in result.body
+
+
+@override_settings(GOTENBERG_HOST="https://gotenberg/")
+@patch("xblock_pdf.utils.requests")
+@pytest.mark.django_db
+def test_successful_conversion_bogus_usage_id(mock_requests):
+    block = make_block(
+        services={
+            "studio_user_permissions": ToyPermissionsService(can_edit_files=True, can_create_files=True),
+            "user": ToyUserService(
+                is_staff=True, user_id=User.objects.create(username="beep", email="beep@example.com").id
+            ),
+            "files": ToyFileService(add_return_value="/static/thing.pdf"),
+        },
+        usage_id="bogus",
+    )
+    mock_response = Response()
+    mock_response.__setstate__({"status_code": 200, "_content": b"boop"})
+    mock_requests.post.return_value = mock_response
+    request = mock_handle_request({"url": "/static/thing.doc"})
+    with pytest.raises(NotImplementedError) as exc:
+        block.convert_pdf(request)
+    assert "Unsupported block location." in str(exc)
 
 
 @override_settings(LMS_ROOT_URL="https://example.com/")
